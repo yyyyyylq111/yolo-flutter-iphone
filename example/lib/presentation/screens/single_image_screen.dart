@@ -36,6 +36,8 @@ class _SingleImageScreenState extends State<SingleImageScreen> {
   int? _lastImageHeight;
   double? _lastEndToEndMs;
   double? _lastAnnotationMs;
+  double? _lastPreprocessingMs;
+  int _targetLongEdge = 640;
 
   @override
   void initState() {
@@ -339,6 +341,56 @@ class _SingleImageScreenState extends State<SingleImageScreen> {
     }
   }
 
+  /// Resize the same source image while preserving its aspect ratio.
+  /// The YOLO26n model, task and thresholds remain unchanged for every run.
+  Future<({Uint8List bytes, int width, int height, double elapsedMs})>
+      _prepareInputImage(Uint8List sourceBytes, int targetLongEdge) async {
+    final watch = Stopwatch()..start();
+    final codec = await ui.instantiateImageCodec(sourceBytes);
+    final frame = await codec.getNextFrame();
+    final source = frame.image;
+    try {
+      final longestSide = source.width > source.height
+          ? source.width
+          : source.height;
+      final scale = targetLongEdge / longestSide;
+      final width = (source.width * scale).round().clamp(1, targetLongEdge).toInt();
+      final height = (source.height * scale).round().clamp(1, targetLongEdge).toInt();
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(
+        recorder,
+        Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+      );
+      canvas.drawImageRect(
+        source,
+        Rect.fromLTWH(0, 0, source.width.toDouble(), source.height.toDouble()),
+        Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+        Paint()..filterQuality = FilterQuality.high,
+      );
+      final picture = recorder.endRecording();
+      final resized = await picture.toImage(width, height);
+      try {
+        final data = await resized.toByteData(format: ui.ImageByteFormat.png);
+        if (data == null) {
+          throw StateError('Could not encode resized input image.');
+        }
+        watch.stop();
+        return (
+          bytes: data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+          width: width,
+          height: height,
+          elapsedMs: watch.elapsedMicroseconds / 1000.0,
+        );
+      } finally {
+        resized.dispose();
+        picture.dispose();
+      }
+    } finally {
+      source.dispose();
+      codec.dispose();
+    }
+  }
+
   Future<void> _pickAndPredict() async {
     if (!_isModelReady || _isInferring || _isExporting) return;
 
@@ -349,7 +401,8 @@ class _SingleImageScreenState extends State<SingleImageScreen> {
       final endToEndWatch = Stopwatch()..start();
       final bytes = await file.readAsBytes();
       final dimensions = await _readImageDimensions(bytes);
-      final imageId = _imageIdFromFile(file);
+      final prepared = await _prepareInputImage(bytes, _targetLongEdge);
+      final imageId = '${_imageIdFromFile(file)}_input${_targetLongEdge}';
 
       setState(() {
         _isInferring = true;
@@ -361,12 +414,19 @@ class _SingleImageScreenState extends State<SingleImageScreen> {
         _lastEndToEndMs = null;
         _lastAnnotationMs = null;
         _lastImageWidth = dimensions.width;
-        _lastImageHeight = dimensions.height;
+        _lastImageHeight = prepared.height;
+        _lastPreprocessingMs = prepared.elapsedMs;
       });
 
       final output = await _localService.inferLocal(
         imageId: imageId,
-        imageBytes: bytes,
+        imageBytes: prepared.bytes,
+        preprocessingMs: prepared.elapsedMs,
+        sourceWidth: dimensions.width,
+        sourceHeight: dimensions.height,
+        inputWidth: prepared.width,
+        inputHeight: prepared.height,
+        targetLongEdge: _targetLongEdge,
       );
 
       if (!mounted) return;
@@ -380,7 +440,7 @@ class _SingleImageScreenState extends State<SingleImageScreen> {
       // even when the native YOLO plugin does not return annotatedImage.
       final annotationWatch = Stopwatch()..start();
       final annotatedImage = await _renderAnnotatedImage(
-        bytes,
+        prepared.bytes,
         output.detections,
       );
       annotationWatch.stop();
@@ -390,8 +450,8 @@ class _SingleImageScreenState extends State<SingleImageScreen> {
       _localService.completeRunMetrics(
         requestId: output.requestId,
         endToEndMs: endToEndMs,
-        imageWidth: dimensions.width,
-        imageHeight: dimensions.height,
+        imageWidth: prepared.width,
+        imageHeight: prepared.height,
         annotationMs: annotationMs,
         imageFormat: file.name.contains('.')
             ? file.name.split('.').last.toLowerCase()
@@ -405,6 +465,7 @@ class _SingleImageScreenState extends State<SingleImageScreen> {
         _lastLatencyMs = output.latencyMs;
         _lastEndToEndMs = endToEndMs;
         _lastAnnotationMs = annotationMs;
+        _lastPreprocessingMs = prepared.elapsedMs;
         _isInferring = false;
       });
     } catch (error) {
@@ -554,6 +615,30 @@ class _SingleImageScreenState extends State<SingleImageScreen> {
           Column(
             children: [
               Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
+                child: Row(
+                  children: [
+                    const Expanded(child: Text('输入图像分辨率（最长边）')),
+                    DropdownButton<int>(
+                      value: _targetLongEdge,
+                      items: const [320, 640, 1280]
+                          .map((value) => DropdownMenuItem<int>(
+                                value: value,
+                                child: Text('$value px'),
+                              ))
+                          .toList(),
+                      onChanged: _isInferring || _isExporting
+                          ? null
+                          : (value) {
+                              if (value != null) {
+                                setState(() => _targetLongEdge = value);
+                              }
+                            },
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
                 padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
                 child: SizedBox(
                   width: double.infinity,
@@ -626,9 +711,10 @@ class _SingleImageScreenState extends State<SingleImageScreen> {
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
                   child: Text(
+                    '预处理 ${(_lastPreprocessingMs ?? 0).toStringAsFixed(1)} ms  |  '
                     '端到端 ${_lastEndToEndMs!.toStringAsFixed(1)} ms  |  '
                     '标注 ${_lastAnnotationMs!.toStringAsFixed(1)} ms  |  '
-                    '${_lastImageWidth}×${_lastImageHeight}',
+                    '输入 ${_lastImageWidth}×${_lastImageHeight}',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),
